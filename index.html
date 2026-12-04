@@ -270,10 +270,10 @@
   </dialog>
   <div class="modal-backdrop" id="modalBackdrop"><div class="modal" id="modal"></div></div><div class="toast" id="toast"></div>
   <script src="./firebase-config.js"></script>
-  <script src="./tutorflow-cloud.js"></script>
-  <script src="./tutorflow-availability.js"></script>
+  <script src="./tutorflow-cloud.js?v=2"></script>
+  <script src="./tutorflow-availability.js?v=2"></script>
   <script src="./tutorflow-student-index.js?v=2"></script>
-  <script src="./tutorflow-cloud-ui.js?v=5"></script>
+  <script src="./tutorflow-cloud-ui.js?v=6"></script>
   <script>
     const KEY='tutorflow-data-v1';
     document.addEventListener('gesturestart',e=>e.preventDefault(),{passive:false});
@@ -321,8 +321,15 @@
     const FIREBASE_CONFIG=loopback
       ? {projectId:'demo-tutorflow',apiKey:'demo-tutorflow',authDomain:'demo-tutorflow.firebaseapp.com',appId:'demo-tutorflow'}
       : window.TUTORFLOW_FIREBASE_CONFIG||null;
-    const FIREBASE_SDK_URLS=['https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js','https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js','https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js'];
-    const LIFF_SDK_URL='https://static.line-scdn.net/liff/edge/2/sdk.js';
+    const FIREBASE_SDK_BASE='https://www.gstatic.com/firebasejs/11.10.0/';
+    const LIFF_SDK_URL='https://static.line-scdn.net/liff/edge/versions/2.31.1/sdk.js';
+    const SDK_INTEGRITY=new Map([
+      [FIREBASE_SDK_BASE+'firebase-app-compat.js','sha384-b1CWci0SaI05xAJao7+U+7e+gNKOl4vZnNQHy/DYL4qnfACkhq8nV/8rasGUskSc'],
+      [FIREBASE_SDK_BASE+'firebase-auth-compat.js','sha384-0Gg4gw2/vCGckM+XGxUmijbO/g+KBWwhLeWlPzehXm7IyXIW1dXJT3FKBdJ8wK+B'],
+      [FIREBASE_SDK_BASE+'firebase-firestore-compat.js','sha384-Ge64KfBOULClHbopA+CuNwcDKcmElYkeU/wCXmAiWN0pqlbET6cPN8IiwMz9w33f'],
+      [LIFF_SDK_URL,'sha384-pMEP4MYupVB/noIfPETDBJUB6BWnU1FMWxN8MqqaYktHT+wBVvp82sa0w7IPkzXv']
+    ]);
+    const FIREBASE_SDK_URLS=[...SDK_INTEGRITY.keys()].filter(url=>url.startsWith(FIREBASE_SDK_BASE));
     const PUBLIC_AVAILABILITY_COLLECTION='publicAvailability';
     const DEFAULT_MINIMUM_AVAILABILITY_MINUTES=31;
     let authenticatedAppStarted=false;
@@ -408,7 +415,20 @@
       return slots.filter(slot=>slot?.date&&publicSlotDurationMinutes(slot)>=minimumMinutes)
         .map(({date,start,end,status})=>({date,start,end,status:status||'available'}));
     }
-    function loadExternalScript(src){return new Promise((resolve,reject)=>{if(document.querySelector(`script[src="${src}"]`)){resolve();return}const script=document.createElement('script');script.src=src;script.onload=resolve;script.onerror=()=>{script.remove();reject(new Error('外部 SDK 載入失敗'))};document.head.appendChild(script)})}
+    function loadExternalScript(src){
+      const integrity=SDK_INTEGRITY.get(src);
+      if(!integrity)return Promise.reject(new Error('外部 SDK 未核對完整性'));
+      return new Promise((resolve,reject)=>{
+        if(document.querySelector(`script[src="${src}"][integrity="${integrity}"]`)){resolve();return}
+        const script=document.createElement('script');
+        script.src=src;
+        script.integrity=integrity;
+        script.crossOrigin='anonymous';
+        script.onload=resolve;
+        script.onerror=()=>{script.remove();reject(new Error('外部 SDK 載入或完整性驗證失敗'))};
+        document.head.appendChild(script);
+      });
+    }
     async function ensureFirebase(){
       if(!FIREBASE_CONFIG?.projectId)throw new Error('尚未設定 Firebase Web 設定');
       if(!firebaseReady)firebaseReady=(async()=>{
@@ -439,7 +459,25 @@
           throw createSyncError('unauthenticated','請重新確認老師帳號。');
         }
         stage='批次寫入 publicAvailability';
-        return await TutorFlowAvailability.sync(session.db,auth.currentUser.uid,publicSlotPayload(slots,minimumMinutes));
+        const payload=publicSlotPayload(slots,minimumMinutes);
+        const publisher=window.TUTORFLOW_AVAILABILITY_PUBLISHER_URL;
+        if(!publisher)return await TutorFlowAvailability.sync(session.db,auth.currentUser.uid,payload);
+        const endpoint=new URL(publisher);
+        if(endpoint.protocol!=='https:'||endpoint.username||endpoint.password||endpoint.pathname!=='/'||endpoint.search||endpoint.hash){
+          throw createSyncError('failed-precondition','公開空堂發布服務的網址必須是 HTTPS 來源。');
+        }
+        const token=await auth.currentUser.getIdToken();
+        if(session!==cloudSession)throw createSyncError('unauthenticated','請重新登入後同步。');
+        const response=await fetch(new URL('/publish-availability',endpoint),{
+          method:'POST',redirect:'error',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
+          body:JSON.stringify({slots:payload})
+        });
+        const result=await response.json();
+        if(!response.ok||!Number.isSafeInteger(result.writtenCount)){
+          const code={401:'unauthenticated',403:'permission-denied',409:'failed-precondition'}[response.status]||'unavailable';
+          throw createSyncError(code,'發布服務未完成同步。');
+        }
+        return {writtenCount:result.writtenCount};
       }catch(error){
         if(error&&typeof error==='object')error.syncStage=stage;
         throw error;
@@ -565,6 +603,8 @@
       try{
         const auth=await firebaseAuth();
         if(action==='register'){
+          const policy=await readSignupPolicy();
+          if(policy===false){setAuthMessage('目前已暫停工作區申請。');return}
           const {user}=await auth.createUserWithEmailAndPassword(email,password);
           await sendAccountVerification(user);
         }else{
@@ -586,12 +626,18 @@
       };
       for(const id of ['#logoutBtn','#leaveCloudAccount','#logoutCloudSettings']){
         $(id).onclick=async()=>{
-          if(cloudSession?.pending&&!retainDraft(cloudSession)){
-            if(!confirm('瀏覽器無法暫存待同步資料。要下載備份後登出嗎？'))return;
-            downloadWorkspace(data,'TutorFlow-待同步備份');
+          const session=cloudSession;
+          try{
+            if(!await prepareCloudLogout(session))return;
+            const auth=await firebaseAuth();
+            await auth.signOut();
+          }catch(error){
+            if(session&&session===cloudSession){
+              session.leaving=false;
+              if(session.pending)retainDraft(session);
+              toast('登出失敗，請稍後再試');
+            }else showCloudGate(authErrorText(error),cloudGateIdentity,true);
           }
-          try{const auth=await firebaseAuth();await auth.signOut()}
-          catch(error){if(cloudSession)toast('登出失敗，請稍後再試');else showCloudGate(authErrorText(error),cloudGateIdentity,true)}
         };
       }
     }
@@ -816,7 +862,7 @@ function renderSettings(){$('#dataSummary').textContent=`${data.students.length}
     function bindCustomPickers(){document.addEventListener('click',e=>{const trigger=e.target.closest('[data-custom-picker]');if(trigger){e.stopImmediatePropagation();const wrapper=trigger.closest('.picker-field'),popover=wrapper.querySelector('.picker-popover'),hidden=wrapper.querySelector('input[type="hidden"]'),kind=trigger.dataset.customPicker;const isOpen=popover.classList.contains('open');closePickers();if(isOpen){trigger.setAttribute('aria-expanded','false');return}if(kind==='date')state.pickerMonth=(hidden.value||todayISO()).slice(0,7)+'-01';renderPickerPopover(popover,kind,hidden.value);popover.classList.add('open');trigger.classList.add('open');trigger.setAttribute('aria-expanded','true');return}const nav=e.target.closest('[data-picker-nav]');if(nav){e.stopImmediatePropagation();const popover=nav.closest('.picker-popover'),month=parseDate(state.pickerMonth||todayISO());month.setMonth(month.getMonth()+(nav.dataset.pickerNav==='next'?1:-1));state.pickerMonth=localDate(month);const wrapper=popover.closest('.picker-field'),hidden=wrapper.querySelector('input[type="hidden"]');renderPickerPopover(popover,'date',hidden.value);return}const period=e.target.closest('[data-picker-period]');if(period){e.stopImmediatePropagation();const popover=period.closest('.picker-popover');renderPickerPeriod(popover,period.dataset.pickerPeriod,popover.closest('.picker-field').querySelector('input[type="hidden"]').value);return}const periodBack=e.target.closest('[data-picker-period-back]');if(periodBack){e.stopImmediatePropagation();const popover=periodBack.closest('.picker-popover'),hidden=popover.closest('.picker-field').querySelector('input[type="hidden"]');renderPickerPopover(popover,'date',hidden.value);return}const year=e.target.closest('[data-picker-year]');if(year){e.stopImmediatePropagation();const popover=year.closest('.picker-popover'),hidden=popover.closest('.picker-field').querySelector('input[type="hidden"]'),month=parseDate(state.pickerMonth||hidden.value||todayISO());month.setFullYear(Number(year.dataset.pickerYear));state.pickerMonth=localDate(month);renderPickerPeriod(popover,'year',hidden.value);return}const monthButton=e.target.closest('[data-picker-month]');if(monthButton){e.stopImmediatePropagation();const popover=monthButton.closest('.picker-popover'),hidden=popover.closest('.picker-field').querySelector('input[type="hidden"]'),month=parseDate(state.pickerMonth||hidden.value||todayISO());month.setMonth(Number(monthButton.dataset.pickerMonth));state.pickerMonth=localDate(month);renderPickerPeriod(popover,'month',hidden.value);return}const hour=e.target.closest('[data-picker-hour]'),minute=e.target.closest('[data-picker-minute]');if(hour||minute){e.stopImmediatePropagation();const button=hour||minute,popover=button.closest('.picker-popover'),wrapper=popover.closest('.picker-field'),hidden=wrapper.querySelector('input[type="hidden"]'),trigger=wrapper.querySelector('.picker-trigger'),parts=(hidden.value||'00:00').split(':'),nextHour=hour?button.dataset.pickerHour:String(parts[0]||'00'),nextMinute=minute?button.dataset.pickerMinute:String(parts[1]||'00'),next=`${nextHour}:${nextMinute}`;hidden.value=next;trigger.querySelector('span').textContent=pickerText('time',next);renderPickerPopover(popover,'time',next);popover.classList.add('open');trigger.classList.add('open');trigger.setAttribute('aria-expanded','true');setTimeout(()=>popover.querySelectorAll('.picker-wheel .selected').forEach(selected=>selected.scrollIntoView({block:'center',behavior:'smooth'})),20);return}const done=e.target.closest('[data-picker-done]');if(done){e.stopImmediatePropagation();closePickers();return}const option=e.target.closest('[data-picker-option]');if(option){e.stopImmediatePropagation();const popover=option.closest('.picker-popover'),wrapper=popover.closest('.picker-field'),hidden=wrapper.querySelector('input[type="hidden"]'),trigger=wrapper.querySelector('.picker-trigger');hidden.value=option.dataset.pickerOption;trigger.querySelector('span').textContent=pickerText(hidden.name==='date'?'date':(hidden.name==='repeatUntil'?'date':'time'),hidden.value);popover.classList.remove('open');trigger.classList.remove('open');trigger.setAttribute('aria-expanded','false');return}if(!e.target.closest('.picker-field'))closePickers()})}
     function openModal(html,wide=false){$('#modal').className='modal'+(wide?' wide':'');$('#modal').innerHTML=html;upgradeFormPickers();const studentFormEl=$('#studentForm');if(studentFormEl){const nameInput=studentFormEl.querySelector('[name="name"]'),existing=data.students.find(item=>item.name===nameInput?.value.trim()),grid=studentFormEl.querySelector('.form-grid');studentFormEl.querySelectorAll('[name="phone"],[name="email"]').forEach(input=>{const field=input.closest('.field');if(field)field.remove()});['phone','email'].forEach(name=>{const hidden=document.createElement('input');hidden.type='hidden';hidden.name=name;hidden.value=existing?.[name]||'';studentFormEl.append(hidden)});const locationField=document.createElement('div');locationField.className='field';locationField.innerHTML=`<label>上課地點</label><input class="input" name="location" value="${esc(existing?.location||'')}" placeholder="線上、學生家或教室"/>`;grid?.append(locationField)}$('#modalBackdrop').classList.add('open')}
     function closeModal(){$('#modalBackdrop').classList.remove('open');state.editingCourse=null}
-    function studentForm(s={}){const editing=!!s.id;openModal(`<div class="modal-head"><div><h2>${editing?'編輯學生':'新增學生'}</h2><p>建立獨立的學生資料與鐘點費</p></div><button class="close-btn" data-close>×</button></div><form id="studentForm"><div class="form-grid"><div class="field"><label>學生姓名 <span class="required">*</span></label><input class="input" name="name" value="${esc(s.name)}" required placeholder="例如：林安安"/><div class="error-text" data-error="name"></div></div><div class="field"><label>主要科目</label><input class="input" name="subject" value="${esc(s.subject)}" placeholder="例如：國中英文"/></div><div class="field"><label>鐘點費（元） <span class="required">*</span></label><input class="input" name="rate" type="number" min="0" step="50" value="${s.rate??''}" required placeholder="800"/><div class="error-text" data-error="rate"></div><div class="form-hint">調整後只套用到新課程</div></div><div class="field"><label for="studentSettlementTiming">收費方式</label><select class="select" id="studentSettlementTiming" name="settlementTiming">${Object.entries(settlementLabels).map(([value,label])=>`<option value="${value}" ${settlementTiming(s.settlementTiming)===value?'selected':''}>${label}</option>`).join('')}</select><div class="form-hint">用於收入管理的月結總覽</div></div><div class="field"><label>聯絡電話</label><input class="input" name="phone" value="${esc(s.phone)}" placeholder="09XX-XXX-XXX"/></div><div class="field"><label>Email</label><input class="input" name="email" type="email" value="${esc(s.email)}" placeholder="student@example.com"/></div><div class="field"><label>備註</label><input class="input" name="memo" value="${esc(s.memo)}" placeholder="學習目標或偏好"/></div></div><div class="form-actions"><button type="button" class="btn btn-ghost" data-close>取消</button><button class="btn btn-primary" type="submit">${editing?'儲存變更':'建立學生'}</button></div></form>`);$('#studentForm').addEventListener('submit',e=>{e.preventDefault();const f=new FormData(e.target),name=String(f.get('name')).trim(),rate=Number(f.get('rate'));if(!name){$('[data-error="name"]').textContent='請輸入學生姓名';return}if(!Number.isFinite(rate)||rate<0){$('[data-error="rate"]').textContent='請輸入有效鐘點費';return}const obj={...s,id:s.id||uid('s'),name,subject:String(f.get('subject')).trim(),rate,settlementTiming:settlementTiming(f.get('settlementTiming')),phone:String(f.get('phone')||'').trim(),email:String(f.get('email')||'').trim(),location:String(f.get('location')||'').trim(),memo:String(f.get('memo')).trim(),color:s.color||palette[data.students.length%3]};if(editing){data.students=data.students.map(x=>x.id===s.id?obj:x);toast('學生資料已更新')}else{data.students.push(obj);toast('學生已建立')}save();closeModal();renderView(state.view)})}
+    function studentForm(s={}){const editing=!!s.id;openModal(`<div class="modal-head"><div><h2>${editing?'編輯學生':'新增學生'}</h2><p>建立獨立的學生資料與鐘點費</p></div><button class="close-btn" data-close>×</button></div><form id="studentForm"><div class="form-grid"><div class="field"><label>學生姓名 <span class="required">*</span></label><input class="input" name="name" value="${esc(s.name)}" required placeholder="例如：林安安"/><div class="error-text" data-error="name"></div></div><div class="field"><label>主要科目</label><input class="input" name="subject" value="${esc(s.subject)}" placeholder="例如：國中英文"/></div><div class="field"><label>鐘點費（元） <span class="required">*</span></label><input class="input" name="rate" type="number" min="0" step="50" value="${esc(s.rate)}" required placeholder="800"/><div class="error-text" data-error="rate"></div><div class="form-hint">調整後只套用到新課程</div></div><div class="field"><label for="studentSettlementTiming">收費方式</label><select class="select" id="studentSettlementTiming" name="settlementTiming">${Object.entries(settlementLabels).map(([value,label])=>`<option value="${value}" ${settlementTiming(s.settlementTiming)===value?'selected':''}>${label}</option>`).join('')}</select><div class="form-hint">用於收入管理的月結總覽</div></div><div class="field"><label>聯絡電話</label><input class="input" name="phone" value="${esc(s.phone)}" placeholder="09XX-XXX-XXX"/></div><div class="field"><label>Email</label><input class="input" name="email" type="email" value="${esc(s.email)}" placeholder="student@example.com"/></div><div class="field"><label>備註</label><input class="input" name="memo" value="${esc(s.memo)}" placeholder="學習目標或偏好"/></div></div><div class="form-actions"><button type="button" class="btn btn-ghost" data-close>取消</button><button class="btn btn-primary" type="submit">${editing?'儲存變更':'建立學生'}</button></div></form>`);$('#studentForm').addEventListener('submit',e=>{e.preventDefault();const f=new FormData(e.target),name=String(f.get('name')).trim(),rate=Number(f.get('rate'));if(!name){$('[data-error="name"]').textContent='請輸入學生姓名';return}if(!Number.isFinite(rate)||rate<0){$('[data-error="rate"]').textContent='請輸入有效鐘點費';return}const obj={...s,id:s.id||uid('s'),name,subject:String(f.get('subject')).trim(),rate,settlementTiming:settlementTiming(f.get('settlementTiming')),phone:String(f.get('phone')||'').trim(),email:String(f.get('email')||'').trim(),location:String(f.get('location')||'').trim(),memo:String(f.get('memo')).trim(),color:s.color||palette[data.students.length%3]};if(editing){data.students=data.students.map(x=>x.id===s.id?obj:x);toast('學生資料已更新')}else{data.students.push(obj);toast('學生已建立')}save();closeModal();renderView(state.view)})}
     function addDays(date,count){const d=parseDate(date);d.setDate(d.getDate()+count);return localDate(d)}
     function recurrenceAnchor(c){return c?.seriesId?data.courses.find(x=>x.id!==c.id&&x.seriesId===c.seriesId&&x.recurrence?.freq):null}
     function skipRecurringOccurrence(c){if(!c?.recurrenceGenerated)return;const anchor=recurrenceAnchor(c);if(!anchor)return;const skips=new Set(anchor.recurrence.skipDates||[]);skips.add(c.date);anchor.recurrence.skipDates=[...skips]}

@@ -2,3 +2,13 @@ node_modules/
 *-debug.log
 .firebase/
 emulator-data/
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+*.pem
+*.key
+*service-account*.json
+*firebase-adminsdk*.json

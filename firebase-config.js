@@ -17,3 +17,6 @@ window.TUTORFLOW_PUBLIC_TEACHER_UID = 'Gt8LnIg2RHNLIdVIYGiI5YomyWK2';
 
 // HTTPS origin of the dedicated account-admin Worker. Its credentials are Worker secrets.
 window.TUTORFLOW_ACCOUNT_ADMIN_URL = '';
+
+// Optional HTTPS origin of the validated availability publisher Worker.
+window.TUTORFLOW_AVAILABILITY_PUBLISHER_URL = '';

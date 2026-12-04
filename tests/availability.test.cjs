@@ -28,13 +28,14 @@ test('aggregating the verified legacy collection retains every typed field and o
   assert.throws(() => prepare({...backup, nextPageToken: 'pending'}, 'owner-id'), /分頁/);
 });
 
-test('sync changes openings and preserves booked rows, metadata and empty-doc behavior', () => {
+test('sync preserves booked intervals and removes fields outside the public projection', () => {
   const prior = {slots: [{...available, label: 'original'}, booked]};
   const overlapsBooking = {...available, start: '18:45', end: '20:00'};
   const after = mergeSlots(prior, [replacement, overlapsBooking]);
-  assert.deepEqual(after, [{...replacement, label: 'original'}, booked]);
+  const safeBooking = {date: booked.date, start: booked.start, end: booked.end, status: booked.status};
+  assert.deepEqual(after, [replacement, safeBooking]);
   assert.deepEqual(viewSlots({slots: after}), [replacement]);
-  assert.deepEqual(mergeSlots(prior, []), [booked]);
+  assert.deepEqual(mergeSlots(prior, []), [safeBooking]);
   assert.throws(() => mergeSlots({slots: {}}, [available]), {code: 'failed-precondition'});
 });
 

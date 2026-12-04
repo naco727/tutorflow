@@ -47,6 +47,7 @@ function mountCloudControls() {
   backupCard.insertAdjacentHTML('beforeend', `
     <div class="form-actions">
       <button type="button" class="btn btn-secondary" id="pendingDraft">匯出待同步草稿</button>
+      <button type="button" class="btn btn-ghost" id="clearCloudDrafts">清除舊草稿</button>
       <button type="button" class="btn btn-secondary" id="legacyBackup" hidden>下載此瀏覽器的舊資料</button>
     </div>`);
   $('#settings-data .settings-grid').insertAdjacentHTML('beforeend', `
@@ -80,6 +81,18 @@ function showCloudGate(message, user, retry = false, verifyEmail = false) {
   $('#leaveCloudAccount').hidden = !user;
   $('#sendAccountVerification').hidden = !verifyEmail;
   $('#verificationMessage').hidden = !verifyEmail;
+}
+
+async function readSignupPolicy() {
+  try {
+    const db = await firestoreDb();
+    const policy = await db.doc('systemSettings/main').get({source: 'server'});
+    return !policy.exists || policy.data().signupOpen === true;
+  } catch (error) {
+    // Old Rules only expose this document to admins. They still enforce membership creation.
+    if (error.code === 'permission-denied') return null;
+    throw error;
+  }
 }
 
 async function sendAccountVerification(user) {
@@ -117,6 +130,8 @@ function lockCloudAccount() {
   $('#modalBackdrop').classList.remove('open');
   const announcement = $('#releaseAnnouncement');
   if (announcement?.open) announcement.close();
+  const reauth = $('#deleteTeacherReauth');
+  if (reauth?.open) reauth.close();
   $('#toast').textContent = '';
 }
 
@@ -138,8 +153,9 @@ function downloadWorkspace(workspace, name) {
 }
 
 function retainDraft(session) {
+  if (session.leaving) return false;
   try {
-    localStorage.setItem(session.draftKey, JSON.stringify(session.pending));
+    sessionStorage.setItem(session.draftKey, JSON.stringify(session.pending));
     return true;
   } catch {
     return false;
@@ -147,7 +163,20 @@ function retainDraft(session) {
 }
 
 function removeDraft(session) {
-  try { localStorage.removeItem(session.draftKey); } catch {}
+  try { sessionStorage.removeItem(session.draftKey); } catch {}
+}
+
+async function prepareCloudLogout(session) {
+  if (!session) return true;
+  if (session.pending && !session.conflict && !session.busy) await flushWorkspace(session);
+  if (session !== cloudSession) return false;
+  if (session.pending) {
+    if (!confirm('部分修改仍未同步。要下載未加密的 JSON 備份後登出嗎？')) return false;
+    downloadWorkspace(JSON.parse(session.pending.queued || session.pending.text), 'TutorFlow-待同步備份');
+  }
+  session.leaving = true;
+  removeDraft(session);
+  return true;
 }
 
 function restoreWorkspace(base) {
@@ -240,7 +269,7 @@ function queueWorkspaceSave() {
     cloudStatus(kept ? '其他裝置已有新資料。這台裝置的修改可在設定中匯出。' : '同步衝突，瀏覽器空間不足。請立即匯出修改。');
     return;
   }
-  cloudStatus(kept ? '修改已暫存在此裝置，等待雲端確認。' : '此裝置無法暫存修改，請保留此頁直到同步完成。');
+  cloudStatus(kept ? '修改已暫存在此分頁，等待雲端確認。' : '此分頁無法暫存修改，請保留此頁直到同步完成。');
   clearTimeout(session.timer);
   session.timer = setTimeout(() => flushWorkspace(session), 500);
 }
@@ -512,7 +541,7 @@ async function showTeacherAdmin() {
     const toggle = $('#toggleSignup');
     const open = !signup.exists || signup.data().signupOpen === true;
     toggle.hidden = false;
-    toggle.textContent = open ? '暫停新帳號申請' : '重新開放帳號申請';
+    toggle.textContent = open ? '暫停工作區申請' : '重新開放工作區申請';
     toggle.onclick = async () => {
       if (session !== cloudSession || !confirm(`確定要${toggle.textContent}？`)) return;
       toggle.disabled = true;
@@ -602,11 +631,42 @@ async function loadTeacherEmails(session, origin) {
   return new Map(result.teachers.map(({uid, email}) => [uid, email]));
 }
 
+function requestDeletionPassword(identity) {
+  if ($('#deleteTeacherReauth')) return Promise.resolve('');
+  const dialog = document.createElement('dialog');
+  dialog.id = 'deleteTeacherReauth';
+  dialog.className = 'modal release-dialog';
+  dialog.setAttribute('aria-labelledby', 'teacherDeletionTitle');
+  dialog.innerHTML = `<h2 id="teacherDeletionTitle">重新驗證管理員</h2>
+    <p>永久刪除「${esc(identity)}」的帳號、學生、課程、教學紀錄、財務和公開空堂。</p>
+    <form method="dialog"><label class="field">目前的登入密碼
+      <input class="input" type="password" autocomplete="current-password" autofocus required />
+    </label><div class="form-actions">
+      <button class="btn btn-ghost" value="cancel" formnovalidate>取消</button>
+      <button class="btn btn-danger" value="delete">驗證並刪除</button>
+    </div></form>`;
+  document.body.append(dialog);
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      const input = dialog.querySelector('input');
+      const password = dialog.returnValue === 'delete' ? input.value : '';
+      input.value = '';
+      dialog.remove();
+      resolve(password);
+    }, {once: true});
+    dialog.showModal();
+  });
+}
+
 async function confirmTeacherDeletion(session, uid, identity, origin, row) {
   if (session !== cloudSession) return;
-  if (!confirm(`將永久刪除 ${identity} 的老師帳號及其學生、課程、教學紀錄、財務和公開空堂。確定刪除？`)) return;
+  const password = await requestDeletionPassword(identity);
+  if (!password || session !== cloudSession) return;
   row.querySelectorAll('button').forEach(button => { button.disabled = true; });
   try {
+    const firebase = await ensureFirebase();
+    if (session !== cloudSession) return;
+    await session.user.reauthenticateWithCredential(firebase.auth.EmailAuthProvider.credential(session.user.email, password));
     const token = await session.user.getIdToken(true);
     if (session !== cloudSession) return;
     const response = await fetch(origin + '/admin/delete-teacher', {
@@ -624,6 +684,7 @@ async function confirmTeacherDeletion(session, uid, identity, origin, row) {
         unauthenticated: '登入資格已失效，請重新登入。',
         forbidden: '目前帳號沒有刪除權限。',
         'protected-account': '這個帳號受到保護。',
+        'recent-login-required': '請重新驗證目前的管理員身分。',
         'teacher-not-found': '找不到這個老師帳號，請重新載入列表。',
         'concurrent-change': '帳號狀態已變更，請重新確認。',
         'not-configured': '帳號管理服務還沒完成設定。',
@@ -631,8 +692,9 @@ async function confirmTeacherDeletion(session, uid, identity, origin, row) {
       };
       toast(messages[result.code] || '暫時無法確認刪除結果，請重新載入列表。');
     }
-  } catch {
-    if (session === cloudSession) toast('暫時無法確認刪除結果，請重新載入列表。');
+  } catch (error) {
+    if (session === cloudSession) toast(String(error?.code || '').startsWith('auth/')
+      ? authErrorText(error) : '暫時無法確認刪除結果，請重新載入列表。');
   } finally {
     if (session === cloudSession) await showTeacherAdmin();
   }
@@ -683,17 +745,25 @@ async function importCloudWorkspace(file) {
   }
 }
 
+function storedCloudDrafts(uidValue) {
+  const prefix = draftPrefix(uidValue);
+  const stored = [];
+  for (const storageName of ['localStorage', 'sessionStorage']) {
+    try {
+      const storage = window[storageName];
+      for (const key of Object.keys(storage).filter(name => name.startsWith(prefix))) {
+        const draft = JSON.parse(storage.getItem(key));
+        if (typeof draft?.text === 'string') stored.push({key, storage, draft});
+      }
+    } catch {}
+  }
+  return stored;
+}
+
 function exportCloudDrafts() {
   const session = cloudSession;
   if (!session) return;
-  const prefix = draftPrefix(session.user.uid);
-  const saved = new Map();
-  try {
-    for (const key of Object.keys(localStorage).filter(key => key.startsWith(prefix))) {
-      const draft = JSON.parse(localStorage.getItem(key));
-      saved.set(key, draft);
-    }
-  } catch {}
+  const saved = new Map(storedCloudDrafts(session.user.uid).map(({key, draft}) => [key, draft]));
   if (session.pending) saved.set(session.draftKey, session.pending);
   if (!saved.size) { toast('此帳號在這個瀏覽器沒有待同步草稿。'); return; }
   const rows = [...saved.values()].sort((a, b) => b.when - a.when);
@@ -720,6 +790,17 @@ function bindCloudWorkspace() {
     } catch { toast('無法讀取舊版備份。請從原本的 TutorFlow 匯出。'); }
   };
   $('#pendingDraft').onclick = exportCloudDrafts;
+  $('#clearCloudDrafts').onclick = () => {
+    const session = cloudSession;
+    if (!session) return;
+    const old = storedCloudDrafts(session.user.uid).filter(({key}) => key !== session.draftKey);
+    if (!old.length) { toast('沒有可清除的舊草稿'); return; }
+    if (!confirm(`清除本機的 ${old.length} 份舊草稿？如需保留，請先匯出。`)) return;
+    try {
+      for (const {key, storage} of old) storage.removeItem(key);
+      toast('已清除舊草稿');
+    } catch { toast('瀏覽器無法清除部分草稿'); }
+  };
   $('#syncStudentIndex').onclick = () => {
     if (cloudSession) return syncStudentIndex(cloudSession, {source: 'manual'});
   };

@@ -7,9 +7,25 @@
   const validId = /^[\w.-]{1,160}$/;
   const validDate = /^\d{4,6}-\d{2}-\d{2}$/;
   const validTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  const legacyCancelled = new Set(['student_leave', 'teacher_cancelled', 'pending', 'makeup']);
+  const courseStatuses = new Set(['scheduled', 'completed', 'cancelled']);
   const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const empty = () => ({students: [], courses: [], notes: [], bookings: [], settings: {}, initialized: true});
   const failure = (code, message) => Object.assign(new Error(message), {code});
+
+  function normalizedRate(value) {
+    if (value == null || value === '') return 0;
+    const rate = typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim())
+      ? Number(value) : value;
+    if (!Number.isFinite(rate) || rate < 0) throw failure('invalid-backup', '備份含無效的鐘點費或課程費率。');
+    return rate;
+  }
+
+  function normalizedPayment(value) {
+    if (value == null || value === false || value === 'false') return false;
+    if (value === true || value === 'true') return true;
+    throw failure('invalid-backup', '備份含無法判讀的課程收款狀態。');
+  }
 
   function validateWorkspace(input) {
     if (!isRecord(input)) throw failure('invalid-backup', '備份檔必須是 TutorFlow JSON。');
@@ -48,6 +64,19 @@
         throw failure('invalid-backup', '學生姓名或顏色格式有誤。');
       }
     }
+    workspace.students = workspace.students.map(student => 'rate' in student
+      ? {...student, rate: normalizedRate(student.rate)} : student);
+    workspace.courses = workspace.courses.map(course => {
+      const normalized = {...course};
+      if ('status' in course) {
+        const status = legacyCancelled.has(course.status) ? 'cancelled' : course.status;
+        if (!courseStatuses.has(status)) throw failure('invalid-backup', '備份含無法辨識的課程狀態。');
+        normalized.status = status;
+      }
+      if ('rateSnapshot' in course) normalized.rateSnapshot = normalizedRate(course.rateSnapshot);
+      if ('paid' in course) normalized.paid = normalizedPayment(course.paid);
+      return normalized;
+    });
     const availability = workspace.settings.availability;
     if (availability != null) {
       if (!isRecord(availability)) throw failure('invalid-backup', '空堂設定格式有誤。');

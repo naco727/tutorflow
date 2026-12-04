@@ -166,6 +166,23 @@ test('only admin controls whether new pending memberships can be created', async
   await assertSucceeds(setDoc(doc(applicant, membership('fresh-teacher')), {role: 'teacher', status: 'pending'}));
 });
 
+test('anonymous readers can only see the signup flag document shape', async () => {
+  const guest = fixture.unauthenticatedContext().firestore();
+  const path = 'systemSettings/main';
+  assert.equal((await assertSucceeds(getDoc(doc(guest, path)))).data().signupOpen, true);
+  await assertFails(getDocs(collection(guest, 'systemSettings')));
+  await fixture.withSecurityRulesDisabled(async context => {
+    await setDoc(doc(context.firestore(), path), {signupOpen: true, internal: 'fixture'});
+  });
+  try {
+    await assertFails(getDoc(doc(guest, path)));
+  } finally {
+    await fixture.withSecurityRulesDisabled(async context => {
+      await setDoc(doc(context.firestore(), path), {signupOpen: true});
+    });
+  }
+});
+
 test('deleting memberships cannot be reactivated and retired UIDs cannot register again', async () => {
   const uid = 'retiring-teacher';
   const marker = 'retiredTeacherAccounts/' + uid;

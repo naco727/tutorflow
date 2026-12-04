@@ -19,6 +19,22 @@ test('reject duplicated or unsafe IDs and invalid schedule before uploading', ()
   }
 });
 
+test('normalize legacy billing values and reject ambiguous payment or invalid rates', () => {
+  const normalized = validateWorkspace({...sample,
+    students: [{...sample.students[0], rate: '700.0'}],
+    courses: [{...lesson, rateSnapshot: '650', status: 'student_leave', paid: 'false'}]
+  });
+  assert.equal(normalized.workspace.students[0].rate, 700);
+  assert.equal(normalized.workspace.courses[0].status, 'cancelled');
+  assert.equal(normalized.workspace.courses[0].rateSnapshot, 650);
+  assert.equal(normalized.workspace.courses[0].paid, false);
+  assert.equal(normalized.paidLessons, 0);
+  for (const fields of [{paid: 'unknown'}, {rateSnapshot: -1}, {status: 'unknown'}]) {
+    assert.throws(() => validateWorkspace({...sample, courses: [{...lesson, ...fields}]}), {code: 'invalid-backup'});
+  }
+  assert.throws(() => validateWorkspace({...sample, students: [{...sample.students[0], rate: {}}]}), {code: 'invalid-backup'});
+});
+
 test('UTF-8 is preserved across chunk boundaries and oversized backups are refused', () => {
   const input = 'x' + '家教🙂'.repeat(25000);
   assert.ok(encode(input).length > 1);

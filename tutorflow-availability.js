@@ -2,6 +2,7 @@
   'use strict';
 
   const fail = (code, message) => Object.assign(new Error(message), {code});
+  const publicStatuses = new Set(['available', 'booked', 'reserved', 'blocked', 'unavailable']);
 
   function documentPath(teacherUid) {
     if (typeof teacherUid !== 'string' || !/^[^/\s]{1,128}$/.test(teacherUid) || /^(__.*__|\.{1,2})$/.test(teacherUid)) {
@@ -26,6 +27,12 @@
     }
   }
 
+  function publicRow(row) {
+    validateRow(row);
+    const {date, start, end, status} = row;
+    return {date, start, end, status: publicStatuses.has(status) ? status : 'unavailable'};
+  }
+
   function mergeSlots(original, calculatedSlots) {
     const key = slot => slot.date + ':' + slot.start;
     const desired = new Map();
@@ -39,30 +46,31 @@
     const seen = new Set();
     const next = [];
 
-    // Existing fields are preserved for matched rows, and booking statuses are never reset.
-    for (const row of prior) {
-      validateRow(row);
+    // Keep reservations as scheduling constraints. Only publish the public fields.
+    for (const raw of prior) {
+      const row = publicRow(raw);
       const id = key(row);
       if (seen.has(id)) throw fail('failed-precondition', '既有空堂的日期與開始時間重複，需要人工核對。');
       seen.add(id);
       const replacement = desired.get(id);
       desired.delete(id);
       if (row.status !== 'available') next.push(row);
-      else if (replacement) next.push({...row, ...replacement});
+      else if (replacement) next.push(replacement);
     }
-    const blocked = next.filter(row => row.status !== 'available');
+    const blockedByDate = new Map();
+    for (const row of next) {
+      if (row.status === 'available') continue;
+      if (!blockedByDate.has(row.date)) blockedByDate.set(row.date, []);
+      blockedByDate.get(row.date).push(row);
+    }
     for (const slot of desired.values()) next.push(slot);
     // A changed start time must not create a new opening across a reserved interval.
-    return next.filter(slot => slot.status !== 'available' || !blocked.some(row =>
-      row.date === slot.date && row.start < slot.end && slot.start < row.end));
+    return next.filter(slot => slot.status !== 'available' || !blockedByDate.get(slot.date)?.some(row =>
+      row.start < slot.end && slot.start < row.end));
   }
 
   function viewSlots(document) {
-    return slotArray(document).map(row => {
-      validateRow(row);
-      const {date, start, end, status} = row;
-      return {date, start, end, status};
-    }).filter(row => row.status === 'available');
+    return slotArray(document).map(publicRow).filter(row => row.status === 'available');
   }
 
   async function sync(db, teacherUid, calculatedSlots) {

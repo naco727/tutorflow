@@ -41,7 +41,8 @@ service cloud.firestore {
     }
 
     match /systemSettings/main {
-      allow get: if admin();
+      allow get: if admin() || !exists(/databases/$(database)/documents/systemSettings/main)
+        || (resource.data.keys().hasOnly(['signupOpen']) && resource.data.signupOpen is bool);
       allow create, update: if admin() && request.resource.data.keys().hasOnly(['signupOpen'])
         && request.resource.data.signupOpen is bool;
     }
