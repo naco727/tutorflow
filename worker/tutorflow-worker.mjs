@@ -2437,7 +2437,13 @@ async function handleMonthlyVisibleText(event,env,textValue) {
         return await respond('目前有多位學生或多個月份待處理，為避免操作錯誤，請改傳「'+(type==='changes'?'需要調整課表':stage==='times'?'已確認課表':'已確認金額')+' '+names[0]+'」，或請老師協助逐份處理。');
       }
     }
-    if(choices.length===0) return await respond('這份月結目前沒有待確認的資料，請使用老師最新傳送的卡片。');
+    if(choices.length===0) {
+      const alreadyDone = states.some(({flow,active,changes,transferSent})=>
+        active===flow.id && (changes || transferSent || (type==='times-ok' && flow.settlementTiming==='monthEnd'))
+      );
+      if(alreadyDone) return;
+      return await respond('這份確認已過期或已完成，無法再操作。');
+    }
     const flow=choices[0];
     const signature=await signMonthlyData(monthlyActionBody(flow,type),env.MONTHLY_ADMIN_KEY);
     await handleMonthlyConfirmation(event,env,'tf-monthly:'+flow.id+':'+type+':'+signature,{
@@ -2483,6 +2489,9 @@ async function monthlyCardActions(flow, secret, showFees) {
     label: showFees ? (isMonthEnd ? "確認" : "確認課程與費用") : "時間正確",
     text: showFees ? "已確認金額" : "已確認課表"
   };
+  if (isMonthEnd && showFees) {
+    return [confirm];
+  }
   // Message action: both parent and teacher can see the actual message in LINE chat.
   // The incoming text still resolves to the active signed monthly flow server-side.
   const change = {type: "message", label: "有異動", text: "需要調整課表"};
@@ -4180,10 +4189,8 @@ function courseStartTimestampMs(course) {
 function tomorrowReminderFlex(studentName, date, courses) {
   const rows = courses.flatMap((course, index) => {
     const timeText = (course.start || "") + "–" + (course.end || "");
-    const metaParts = [course.title, course.location].map(v => String(v || "").trim()).filter(Boolean);
     const block = b([
-      t(timeText, {size: "lg", weight: "bold", color: C.deep}),
-      ...(metaParts.length ? [t(metaParts.join(" · "), {size: "xs", color: C.muted, margin: "xs"})] : [])
+      t(timeText, {size: "lg", weight: "bold", color: C.deep})
     ], {backgroundColor: C.mint, cornerRadius: "10px", paddingAll: "12px", margin: index ? "sm" : "md"});
     return [block];
   });

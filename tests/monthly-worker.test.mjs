@@ -206,6 +206,7 @@ test('monthly preview supports monthStart vs monthEnd and owner-only Firebase ID
   assert.match(flexJson, /2027 年 1 月 5 日/);
   assert.match(flexJson, /"label":"確認"/);
   assert.doesNotMatch(flexJson, /"label":"確認課程與費用"/);
+  assert.doesNotMatch(flexJson, /有異動/);
 
   // Parent confirms via visible text with space ("已確認金額 學生乙 2026-12") and receives transfer instructions.
   const pending = [];
@@ -227,6 +228,17 @@ test('monthly preview supports monthStart vs monthEnd and owner-only Firebase ID
   assert.match(transferText, /NT\$1,300/);
   assert.match(transferText, /2027 年 1 月 5 日 前完成繳費/);
   assert.match(transferText, /銀行代碼 822 帳號 123456/);
+
+  // Clicking confirm again after completion is silently ignored (no extra push/reply).
+  const pending2 = [];
+  const webhookRes2 = await worker.fetch(makeRequest('/', {
+    method: 'POST',
+    body: webhookBody,
+    headers: {'x-line-signature': createHmac('sha256', 'line-secret').update(webhookBody).digest('base64')}
+  }), configured, {waitUntil: job => pending2.push(job)});
+  assert.equal(webhookRes2.status, 200);
+  await Promise.all(pending2);
+  assert.equal(pushedMessages.length, 2);
 });
 
 test('signed LINE binding postback still opens the existing KV name flow', async t => {
@@ -446,6 +458,8 @@ test('scheduled cron sends 24h-ahead reminders only to bound parents and dedupli
   assert.match(text, /明日上課提醒/);
   assert.match(text, /已綁定學生/);
   assert.match(text, new RegExp(targetStart));
+  assert.doesNotMatch(text, /國中數學/);
+  assert.doesNotMatch(text, /線上/);
   assert.doesNotMatch(text, /取消課程/);
   assert.doesNotMatch(text, /未綁定學生/);
   assert.doesNotMatch(text, /尚未到24h課程/);
