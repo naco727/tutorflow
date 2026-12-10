@@ -1178,13 +1178,15 @@ async function loadMonthlyWorkspace(env, accessToken, uid = teacherUid(env)) {
     databaseId: env.FIRESTORE_DATABASE_ID || "(default)"
   });
 }
-async function monthlyBindingIsActive(env, binding, accessToken, workspace) {
+async function monthlyBindingIsActive(env, binding, accessToken, workspace, activeStudentIds = null) {
   if (!validMonthlyBinding(binding, teacherUid(env))) return false;
   const identity = JSON.stringify([binding.teacherUid, binding.studentId, binding.lineUserId,
     binding.bindingId ?? binding.boundAt]);
   const key = "monthly:binding-inactive:" + monthlyHex(await monthlyDigest(identity));
   if (await env.MONTHLY_BINDINGS.get(key)) return false;
-  const indexed = await readStudentIndexActive(env, binding.studentId, accessToken);
+  const indexed = activeStudentIds instanceof Set
+    ? activeStudentIds.has(binding.studentId)
+    : await readStudentIndexActive(env, binding.studentId, accessToken);
   if (indexed) {
     const source = workspace || (await loadMonthlyWorkspace(env, accessToken)).workspace;
     if (source.students.some(student => student.id === binding.studentId)) return true;
@@ -1541,7 +1543,8 @@ async function getBoundParent(
   env,
   studentId,
   accessToken,
-  workspace
+  workspace,
+  activeStudentIds = null
 ) {
   if (!env.MONTHLY_BINDINGS) return null;
   const binding =
@@ -1550,7 +1553,7 @@ async function getBoundParent(
       "json"
     );
   if (!validMonthlyBinding(binding, teacherUid(env)) || binding.studentId !== studentId) return null;
-  if (!await monthlyBindingIsActive(env, binding, accessToken, workspace)) return null;
+  if (!await monthlyBindingIsActive(env, binding, accessToken, workspace, activeStudentIds)) return null;
   const reverse=await env.MONTHLY_BINDINGS.get(parentKey(env,binding.lineUserId),'json');
   return parentBindingEntries(reverse).some(x=>sameMonthlyBinding(binding,x))?binding:null;
 }
@@ -1629,12 +1632,28 @@ async function firebaseAccessToken(env) {
   }
   if (
     firebaseTokenCache &&
+    firebaseTokenCache.project === expectedProject &&
     firebaseTokenCache.email ===
       account.client_email &&
     firebaseTokenCache.expiresAt >
       Date.now() + 60000
   ) {
     return firebaseTokenCache.accessToken;
+  }
+  const kvTokenKey = "oauth:firebase:" + expectedProject + ":" + account.client_email;
+  if (env.MONTHLY_BINDINGS) {
+    try {
+      const cached = await env.MONTHLY_BINDINGS.get(kvTokenKey, "json");
+      if (cached?.accessToken && Number(cached.expiresAt) > Date.now() + 60000) {
+        firebaseTokenCache = {
+          project: expectedProject,
+          email: account.client_email,
+          accessToken: cached.accessToken,
+          expiresAt: Number(cached.expiresAt)
+        };
+        return cached.accessToken;
+      }
+    } catch {}
   }
   const now = Math.floor(
     Date.now() / 1000
@@ -1709,14 +1728,24 @@ async function firebaseAccessToken(env) {
       "Missing Google access token"
     );
   }
+  const ttlSeconds = Number(token.expires_in || 3600);
+  const expiresAt = Date.now() + ttlSeconds * 1000;
   firebaseTokenCache = {
+    project: expectedProject,
     email: account.client_email,
     accessToken: token.access_token,
-    expiresAt:
-      Date.now() +
-      Number(token.expires_in || 3600) *
-        1000
+    expiresAt
   };
+  if (env.MONTHLY_BINDINGS) {
+    try {
+      const kvTtl = Math.max(60, Math.min(3000, Math.floor(ttlSeconds) - 300));
+      await env.MONTHLY_BINDINGS.put(
+        kvTokenKey,
+        JSON.stringify({accessToken: token.access_token, expiresAt}),
+        {expirationTtl: kvTtl}
+      );
+    } catch {}
+  }
   return token.access_token;
 }
 // ========================================
@@ -2387,11 +2416,14 @@ async function handleMonthlyVisibleText(event,env,textValue) {
       active===flow.id && !changes && !transferSent &&
       (type==='changes'?true:type==='times-ok'?!feesSent:!!feesSent)).map(x=>x.flow);
     let choices=possible;
+    let loadedToken=null;
+    let loadedWorkspace=null;
     const suffix=textValue.replace(/^(?:已確認(?:課表|金額)|需要調整課表)/,'').replace(/^[ ｜|]+/,'').trim();
     if(suffix || choices.length>1) {
       // Only load the full workspace when names are necessary for disambiguation.
-      const token=await firebaseAccessToken(env);
-      const {workspace}=await loadMonthlyWorkspace(env,token);
+      loadedToken=await firebaseAccessToken(env);
+      const {workspace}=await loadMonthlyWorkspace(env,loadedToken);
+      loadedWorkspace=workspace;
       if(suffix) choices=possible.filter(f=>{
         const student=workspace.students.find(s=>s.id===f.studentId);
         return suffix===student?.name || suffix===f.month || suffix===student?.name+' '+f.month;
@@ -2405,7 +2437,10 @@ async function handleMonthlyVisibleText(event,env,textValue) {
     if(choices.length===0) return await respond('這份月結目前沒有待確認的資料，請使用老師最新傳送的卡片。');
     const flow=choices[0];
     const signature=await signMonthlyData(monthlyActionBody(flow,type),env.MONTHLY_ADMIN_KEY);
-    await handleMonthlyConfirmation(event,env,'tf-monthly:'+flow.id+':'+type+':'+signature);
+    await handleMonthlyConfirmation(event,env,'tf-monthly:'+flow.id+':'+type+':'+signature,{
+      accessToken:loadedToken,
+      workspace:loadedWorkspace
+    });
     console.log('Monthly visible confirmation timing', {stage, elapsedMs:Date.now()-startedAt});
   } catch(error) {
     console.error('Visible monthly confirmation failed', {error:error?.name||'Error', stage, elapsedMs:Date.now()-startedAt});
@@ -2553,7 +2588,7 @@ async function sendMonthlyStatement(env, secret, statement, revision, {ticket, n
     return replyJson({error: "目前無法確認 LINE 是否已受理。請在此預覽使用同一個送出按鈕重試。"}, 502);
   }
 }
-async function handleMonthlyConfirmation(event, env, data) {
+async function handleMonthlyConfirmation(event, env, data, preloaded = null) {
   const match = MONTHLY_CONFIRM_ACTION.exec(data);
   const sender = getUserId(event);
   if (!match || !sender || !env.MONTHLY_BINDINGS || !env.MONTHLY_ADMIN_KEY) return;
@@ -2566,8 +2601,10 @@ async function handleMonthlyConfirmation(event, env, data) {
       return await message("這份確認暫時無法讀取或已過期。請稍後重試，或請老師重新傳送。");
     }
     if (flow.lineUserId !== sender || !await validSignature(monthlyActionBody(flow, action), signature, env.MONTHLY_ADMIN_KEY)) return;
-    const accessToken = await firebaseAccessToken(env);
-    const {workspace} = await loadMonthlyWorkspace(env, accessToken, flow.teacherUid);
+    const accessToken = preloaded?.accessToken || await firebaseAccessToken(env);
+    const workspace = (preloaded?.workspace && flow.teacherUid === teacherUid(env))
+      ? preloaded.workspace
+      : (await loadMonthlyWorkspace(env, accessToken, flow.teacherUid)).workspace;
     const binding = await getBoundParent(env, flow.studentId, accessToken, workspace);
     if (!binding || binding.lineUserId !== sender || binding.boundAt !== flow.boundAt) {
       return await message("這份確認的家長綁定已更新，請老師重新傳送。");
@@ -3822,9 +3859,10 @@ async function handleTeacher(event,env,base){
         listMonthlyStudents(env,teacherUid(env),token)
       ]);
       const studentById=new Map(workspace.students.map(s=>[s.id,s]));
+      const activeStudentIds=new Set(students.map(s=>s.id));
       const indexed=students.filter(s=>studentById.has(s.id));
       const checked=await teacherMapLimited(indexed,4,async s=>{
-        const binding=await getBoundParent(env,s.id,token,workspace);
+        const binding=await getBoundParent(env,s.id,token,workspace,activeStudentIds);
         const timing=studentSettlementTiming(studentById.get(s.id));
         const targetMonth=explicitMonth||(timing==='monthEnd'?currentMonth:nextMonth);
         return {...s,bound:!!binding,settlementTiming:timing,month:targetMonth};
