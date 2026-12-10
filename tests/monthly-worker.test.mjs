@@ -205,23 +205,18 @@ test('monthly preview supports monthStart vs monthEnd and owner-only Firebase ID
   assert.match(flexJson, /NT\$1,300/);
   assert.match(flexJson, /2027 年 1 月 5 日/);
   assert.match(flexJson, /"label":"確認"/);
-  assert.match(flexJson, /"type":"postback"/);
+  assert.match(flexJson, /"type":"message"/);
+  assert.match(flexJson, /"text":"已確認金額"/);
   assert.doesNotMatch(flexJson, /"label":"確認課程與費用"/);
-  assert.doesNotMatch(flexJson, /已確認金額/);
   assert.doesNotMatch(flexJson, /有異動/);
 
-  const postbackMatch = flexJson.match(/"data":"(tf-monthly:[^"]+)"/);
-  assert.ok(postbackMatch);
-  const postbackData = postbackMatch[1];
-
-  // Parent clicks postback confirm button and receives transfer instructions.
+  // Parent confirms via visible message button ("已確認金額") and receives transfer instructions.
   const pending = [];
   const webhookBody = JSON.stringify({events: [{
-    type: 'postback',
-    webhookEventId: 'evt-1',
+    type: 'message',
     source: {type: 'user', userId: parentId},
     replyToken: 'reply-token-1',
-    postback: {data: postbackData}
+    message: {type: 'text', text: '已確認金額'}
   }]});
   const webhookRes = await worker.fetch(makeRequest('/', {
     method: 'POST',
@@ -236,19 +231,12 @@ test('monthly preview supports monthStart vs monthEnd and owner-only Firebase ID
   assert.match(transferText, /2027 年 1 月 5 日 前完成繳費/);
   assert.match(transferText, /銀行代碼 822 帳號 123456/);
 
-  // Clicking the postback button again after completion is silently ignored (locked).
+  // Clicking confirm again after completion is silently ignored (no extra push/reply).
   const pending2 = [];
-  const webhookBody2 = JSON.stringify({events: [{
-    type: 'postback',
-    webhookEventId: 'evt-2',
-    source: {type: 'user', userId: parentId},
-    replyToken: 'reply-token-2',
-    postback: {data: postbackData}
-  }]});
   const webhookRes2 = await worker.fetch(makeRequest('/', {
     method: 'POST',
-    body: webhookBody2,
-    headers: {'x-line-signature': createHmac('sha256', 'line-secret').update(webhookBody2).digest('base64')}
+    body: webhookBody,
+    headers: {'x-line-signature': createHmac('sha256', 'line-secret').update(webhookBody).digest('base64')}
   }), configured, {waitUntil: job => pending2.push(job)});
   assert.equal(webhookRes2.status, 200);
   await Promise.all(pending2);

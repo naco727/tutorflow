@@ -2437,13 +2437,7 @@ async function handleMonthlyVisibleText(event,env,textValue) {
         return await respond('目前有多位學生或多個月份待處理，為避免操作錯誤，請改傳「'+(type==='changes'?'需要調整課表':stage==='times'?'已確認課表':'已確認金額')+' '+names[0]+'」，或請老師協助逐份處理。');
       }
     }
-    if(choices.length===0) {
-      const alreadyDone = states.some(({flow,active,changes,transferSent})=>
-        active===flow.id && (changes || transferSent || (type==='times-ok' && flow.settlementTiming==='monthEnd'))
-      );
-      if(alreadyDone) return;
-      return await respond('這份確認已過期或已完成，無法再操作。');
-    }
+    if(choices.length===0) return;
     const flow=choices[0];
     const signature=await signMonthlyData(monthlyActionBody(flow,type),env.MONTHLY_ADMIN_KEY);
     await handleMonthlyConfirmation(event,env,'tf-monthly:'+flow.id+':'+type+':'+signature,{
@@ -2482,23 +2476,19 @@ function monthlyActionBody(flow, action) {
   return JSON.stringify([flow.id, flow.teacherUid, flow.lineUserId, flow.scheduleDigest, action]);
 }
 async function monthlyCardActions(flow, secret, showFees) {
+  // type=message 才是真正送出家長文字訊息，官方帳號管理後台能看到。
   const isMonthEnd = flow?.settlementTiming === "monthEnd";
-  const confirmType = showFees ? "fees-ok" : "times-ok";
-  const confirmSig = await signMonthlyData(monthlyActionBody(flow, confirmType), secret);
   const confirm = {
-    type: "postback",
+    type: "message",
     label: showFees ? (isMonthEnd ? "確認" : "確認課程與費用") : "時間正確",
-    data: "tf-monthly:" + flow.id + ":" + confirmType + ":" + confirmSig
+    text: showFees ? "已確認金額" : "已確認課表"
   };
   if (isMonthEnd && showFees) {
     return [confirm];
   }
-  const changeSig = await signMonthlyData(monthlyActionBody(flow, "changes"), secret);
-  const change = {
-    type: "postback",
-    label: "有異動",
-    data: "tf-monthly:" + flow.id + ":changes:" + changeSig
-  };
+  // Message action: both parent and teacher can see the actual message in LINE chat.
+  // The incoming text still resolves to the active signed monthly flow server-side.
+  const change = {type: "message", label: "有異動", text: "需要調整課表"};
   return [confirm, change];
 }
 async function monthlyDigest(value) {
