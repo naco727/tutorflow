@@ -114,6 +114,9 @@ export default {
       processEvents(payload.events || [], env, base)
     );
     return new Response("OK");
+  },
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(sendTomorrowReminders(env));
   }
 };
 // ========================================
@@ -2474,12 +2477,16 @@ function monthlyActionBody(flow, action) {
 }
 async function monthlyCardActions(flow, secret, showFees) {
   // type=message 才是真正送出家長文字訊息，官方帳號管理後台能看到。
-  const confirm = {type:'message',label:showFees?'確認課程與費用':'時間正確',
-    text:showFees?'已確認金額':'已確認課表'};
+  const isMonthEnd = flow?.settlementTiming === "monthEnd";
+  const confirm = {
+    type: "message",
+    label: showFees ? (isMonthEnd ? "確認" : "確認課程與費用") : "時間正確",
+    text: showFees ? "已確認金額" : "已確認課表"
+  };
   // Message action: both parent and teacher can see the actual message in LINE chat.
   // The incoming text still resolves to the active signed monthly flow server-side.
-  const change = {type:'message',label:'有異動',text:'需要調整課表'};
-  return [confirm,change];
+  const change = {type: "message", label: "有異動", text: "需要調整課表"};
+  return [confirm, change];
 }
 async function monthlyDigest(value) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
@@ -4156,4 +4163,95 @@ async function parentRichMenuAdmin(request,env,pathname) {
     return jsonReply({linked:ids.length,checked:listing.keys.length,cursor:listing.list_complete?'':listing.cursor||''});
   }
   return jsonReply({error:'未知操作'},404);
+}
+// ========================================
+// 明日上課提醒（Cloudflare Cron Trigger：建議 0 12 * * * = 台灣時間 20:00）
+// 僅發送給已完成有效綁定之家長，並依課程內容防重複推播。
+// ========================================
+function tomorrowReminderFlex(studentName, date, courses) {
+  const rows = courses.flatMap((course, index) => {
+    const timeText = (course.start || "") + "–" + (course.end || "");
+    const metaParts = [course.title, course.location].map(v => String(v || "").trim()).filter(Boolean);
+    const block = b([
+      t(timeText, {size: "lg", weight: "bold", color: C.deep}),
+      ...(metaParts.length ? [t(metaParts.join(" · "), {size: "xs", color: C.muted, margin: "xs"})] : [])
+    ], {backgroundColor: C.mint, cornerRadius: "10px", paddingAll: "12px", margin: index ? "sm" : "md"});
+    return [block];
+  });
+  return {
+    type: "flex",
+    altText: "明日上課提醒｜" + studentName + " " + formatDate(date),
+    contents: {
+      type: "bubble",
+      size: "mega",
+      body: b([
+        t("Nami家教  /  明日上課提醒", {size: "xs", weight: "bold", color: C.green}),
+        t(studentName + "｜" + formatDate(date), {size: "xl", weight: "bold", color: C.deep, margin: "sm"}),
+        t("提醒您明天有安排家教課程：", {size: "sm", color: C.muted, margin: "sm"}),
+        sep("lg"),
+        ...rows,
+        sep("lg"),
+        t("請學生提前準備好教材與作業。如需請假或調整時間，請提前聯繫老師。", {size: "xs", color: C.muted, margin: "md"})
+      ], {backgroundColor: C.white, paddingAll: "18px", spacing: "xs"})
+    }
+  };
+}
+async function tomorrowReminderRetryKey(uid, date, studentId, digest) {
+  const bytes = (await monthlyDigest("tomorrow-reminder:" + uid + ":" + date + ":" + studentId + ":" + digest)).slice(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = monthlyHex(bytes);
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join("-");
+}
+async function sendTomorrowReminders(env) {
+  if (!bindingReady(env) || !env.LINE_CHANNEL_ACCESS_TOKEN) return {sent: 0, skipped: 0, failed: 0};
+  const uid = teacherUid(env);
+  const tomorrow = addDays(taipeiToday(), 1);
+  const accessToken = await firebaseAccessToken(env);
+  const [{workspace}, students] = await Promise.all([
+    loadMonthlyWorkspace(env, accessToken, uid),
+    listMonthlyStudents(env, uid, accessToken)
+  ]);
+  const activeStudentIds = new Set(students.map(s => s.id));
+  const studentById = new Map(workspace.students.map(s => [s.id, s]));
+  const coursesByStudent = new Map();
+  for (const course of workspace.courses) {
+    if (!course || course.date !== tomorrow || course.status !== "scheduled") continue;
+    if (typeof course.studentId !== "string" || !activeStudentIds.has(course.studentId)) continue;
+    if (!coursesByStudent.has(course.studentId)) coursesByStudent.set(course.studentId, []);
+    coursesByStudent.get(course.studentId).push(course);
+  }
+  let sent = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const [studentId, list] of coursesByStudent) {
+    try {
+      const binding = await getBoundParent(env, studentId, accessToken, workspace, activeStudentIds);
+      if (!binding) {
+        skipped++;
+        continue;
+      }
+      const courses = list.slice().sort((a, b) => String(a.start || "").localeCompare(String(b.start || "")) || String(a.id || "").localeCompare(String(b.id || "")));
+      const digest = monthlyHex(await monthlyDigest(JSON.stringify(
+        courses.map(c => [c.id, c.start || "", c.end || "", c.title || "", c.location || ""])
+      )));
+      const logKey = "reminder:tomorrow:" + uid + ":" + tomorrow + ":" + studentId + ":" + digest;
+      if (await env.MONTHLY_BINDINGS.get(logKey)) {
+        skipped++;
+        continue;
+      }
+      const studentName = studentById.get(studentId)?.name || courses[0]?.studentNameSnapshot || "學生";
+      const retryKey = await tomorrowReminderRetryKey(uid, tomorrow, studentId, digest);
+      await pushMessage(env, binding.lineUserId, tomorrowReminderFlex(studentName, tomorrow, courses), retryKey);
+      await env.MONTHLY_BINDINGS.put(logKey, JSON.stringify({
+        status: "sent", studentId, date: tomorrow, sentAt: new Date().toISOString()
+      }), {expirationTtl: 3 * 24 * 60 * 60});
+      sent++;
+    } catch (error) {
+      failed++;
+      console.error("Tomorrow reminder failed", {code: error?.code || error?.name || "Error"});
+    }
+  }
+  console.log("Tomorrow reminders finished", {date: tomorrow, matchedStudents: coursesByStudent.size, sent, skipped, failed});
+  return {date: tomorrow, sent, skipped, failed};
 }

@@ -204,6 +204,8 @@ test('monthly preview supports monthStart vs monthEnd and owner-only Firebase ID
   assert.match(flexJson, /月末課程與費用確認/);
   assert.match(flexJson, /NT\$1,300/);
   assert.match(flexJson, /2027 年 1 月 5 日/);
+  assert.match(flexJson, /"label":"確認"/);
+  assert.doesNotMatch(flexJson, /"label":"確認課程與費用"/);
 
   // Parent confirms via visible text with space ("已確認金額 學生乙 2026-12") and receives transfer instructions.
   const pending = [];
@@ -345,4 +347,89 @@ test('owner can preview and send lesson notes from TutorFlow web while other tea
   }), configured)).json();
   assert.equal(secondPreview.alreadySent, true);
   assert.equal(secondPreview.recipient.ticket, undefined);
+});
+
+test('scheduled cron sends tomorrow reminders only to bound parents and deduplicates repeats', async t => {
+  const {privateKey} = generateKeyPairSync('rsa', {modulusLength: 2048});
+  const parentId = 'U0123456789abcdef0123456789abcdef';
+  const binding = {
+    teacherUid: teacher, studentId: 's1', lineUserId: parentId,
+    status: 'active', boundAt: '2026-12-01T00:00:00.000Z', bindingId: 'b-1'
+  };
+  const kv = makeKv({
+    ['monthly:student:' + teacher + ':s1']: JSON.stringify(binding),
+    ['monthly:parent:' + teacher + ':' + parentId]: JSON.stringify({version: 2, bindings: [binding]})
+  });
+  const configured = {
+    ...env,
+    MONTHLY_BINDINGS: kv,
+    LINE_CHANNEL_ACCESS_TOKEN: 'line-token',
+    FIREBASE_SERVICE_ACCOUNT: JSON.stringify({
+      client_email: 'service@example.invalid', project_id: project, private_key: privateKey.export({format: 'pem', type: 'pkcs8'})
+    })
+  };
+  const taipeiTodayParts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit'})
+      .formatToParts(new Date()).map(p => [p.type, p.value])
+  );
+  const tomorrowDate = new Date(`${taipeiTodayParts.year}-${taipeiTodayParts.month}-${taipeiTodayParts.day}T00:00:00Z`);
+  tomorrowDate.setUTCDate(tomorrowDate.getUTCDate() + 1);
+  const tomorrow = tomorrowDate.toISOString().slice(0, 10);
+
+  const workspace = {
+    students: [
+      {id: 's1', name: '已綁定學生', rate: 600},
+      {id: 's2', name: '未綁定學生', rate: 600}
+    ],
+    courses: [
+      {id: 'c1', studentId: 's1', date: tomorrow, start: '19:00', end: '20:30', title: '國中數學', location: '線上', status: 'scheduled'},
+      {id: 'c2', studentId: 's1', date: tomorrow, start: '21:00', end: '22:00', title: '取消課程', status: 'cancelled'},
+      {id: 'c3', studentId: 's2', date: tomorrow, start: '18:00', end: '19:00', title: '未綁定課程', status: 'scheduled'}
+    ],
+    notes: []
+  };
+  const chunks = cloud.encode(JSON.stringify(workspace));
+  const pushed = [];
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input);
+    if (url.hostname === 'oauth2.googleapis.com') {
+      return Response.json({access_token: 'fixture-google-token', expires_in: 3600});
+    }
+    if (url.hostname === 'api.line.me' && url.pathname === '/v2/bot/message/push') {
+      pushed.push(JSON.parse(options.body));
+      return new Response('{}', {status: 200});
+    }
+    if (url.pathname.endsWith(':runQuery')) {
+      return Response.json([
+        {document: {name: indexName('s1'), fields: {name: {stringValue: '已綁定學生'}}}},
+        {document: {name: indexName('s2'), fields: {name: {stringValue: '未綁定學生'}}}}
+      ]);
+    }
+    const {documents} = JSON.parse(options.body);
+    return Response.json(documents.map(name => {
+      if (name === headName) return {found: {name, updateTime: '2026-12-01T00:00:00Z', fields: {
+        version: {integerValue: '1'}, revision: {integerValue: '10'}, chunkCount: {integerValue: String(chunks.length)},
+        mutationId: {stringValue: 'fixture'}
+      }}};
+      return {found: {name, fields: {payload: {stringValue: chunks[Number(name.split('/').at(-1))]}}}};
+    }));
+  });
+
+  const jobs = [];
+  await worker.scheduled({}, configured, {waitUntil: job => jobs.push(job)});
+  await Promise.all(jobs);
+  assert.equal(pushed.length, 1);
+  assert.equal(pushed[0].to, parentId);
+  const text = JSON.stringify(pushed[0]);
+  assert.match(text, /明日上課提醒/);
+  assert.match(text, /已綁定學生/);
+  assert.match(text, /19:00–20:30/);
+  assert.doesNotMatch(text, /取消課程/);
+  assert.doesNotMatch(text, /未綁定學生/);
+
+  // Running scheduled again for the same day/schedule does not push a duplicate.
+  const jobs2 = [];
+  await worker.scheduled({}, configured, {waitUntil: job => jobs2.push(job)});
+  await Promise.all(jobs2);
+  assert.equal(pushed.length, 1);
 });
