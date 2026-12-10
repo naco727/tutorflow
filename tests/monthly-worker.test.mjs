@@ -241,6 +241,56 @@ test('monthly preview supports monthStart vs monthEnd and owner-only Firebase ID
   assert.equal(webhookRes2.status, 200);
   await Promise.all(pending2);
   assert.equal(pushedMessages.length, 2);
+
+  // Also test full monthStart 2-stage flow from TutorFlow web:
+  // Stage 1 (times card) -> parent sends "已確認課表" -> Stage 2 (fees card) -> parent sends "已確認金額" -> transfer instructions.
+  const kvStart = makeKv({
+    ['monthly:student:' + teacher + ':s1']: JSON.stringify({...binding, studentId: 's1', bindingId: 'b-start'}),
+    ['monthly:parent:' + teacher + ':' + parentId]: JSON.stringify({version: 2, bindings: [{...binding, studentId: 's1', bindingId: 'b-start'}]})
+  });
+  const configuredStart = {...configured, MONTHLY_BINDINGS: kvStart};
+  const previewStart2Res = await worker.fetch(makeRequest('/admin/monthly-preview', {
+    method: 'POST', headers: ownerHeaders, body: JSON.stringify({studentId: 's1', month: '2026-12'})
+  }), configuredStart);
+  const previewStart2 = await previewStart2Res.json();
+  const sendStartRes = await worker.fetch(makeRequest('/admin/monthly-send', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({studentId: 's1', month: '2026-12', ticket: previewStart2.recipient.ticket, note: '', confirmed: true})
+  }), configuredStart);
+  assert.equal(sendStartRes.status, 200);
+  assert.equal(pushedMessages.length, 3);
+  assert.match(JSON.stringify(pushedMessages[2]), /家教上課時間確認/);
+  assert.match(JSON.stringify(pushedMessages[2]), /"label":"時間正確"/);
+
+  // Parent confirms times -> receives Stage 2 fee card.
+  const pStart1 = [];
+  const wbStart1 = JSON.stringify({events: [{
+    type: 'message', source: {type: 'user', userId: parentId}, replyToken: 'rt-s1',
+    message: {type: 'text', text: '已確認課表'}
+  }]});
+  await worker.fetch(makeRequest('/', {
+    method: 'POST', body: wbStart1,
+    headers: {'x-line-signature': createHmac('sha256', 'line-secret').update(wbStart1).digest('base64')}
+  }), configuredStart, {waitUntil: job => pStart1.push(job)});
+  await Promise.all(pStart1);
+  assert.equal(pushedMessages.length, 4);
+  assert.match(JSON.stringify(pushedMessages[3]), /家教課程與費用確認/);
+  assert.match(JSON.stringify(pushedMessages[3]), /"label":"確認課程與費用"/);
+
+  // Parent confirms fees -> receives transfer instructions.
+  const pStart2 = [];
+  const wbStart2 = JSON.stringify({events: [{
+    type: 'message', source: {type: 'user', userId: parentId}, replyToken: 'rt-s2',
+    message: {type: 'text', text: '已確認金額'}
+  }]});
+  await worker.fetch(makeRequest('/', {
+    method: 'POST', body: wbStart2,
+    headers: {'x-line-signature': createHmac('sha256', 'line-secret').update(wbStart2).digest('base64')}
+  }), configuredStart, {waitUntil: job => pStart2.push(job)});
+  await Promise.all(pStart2);
+  assert.equal(pushedMessages.length, 5);
+  assert.match(pushedMessages[4].messages[0].text, /NT\$2,400/);
 });
 
 test('signed LINE binding postback still opens the existing KV name flow', async t => {
