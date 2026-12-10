@@ -620,6 +620,226 @@ function teacherAdminOrigin() {
   return '';
 }
 
+function monthlyLineOrigin() {
+  try {
+    const url = new URL(window.TUTORFLOW_MONTHLY_LINE_URL);
+    if (url.protocol === 'https:' && !url.username && !url.password) {
+      return url.origin;
+    }
+  } catch {}
+  return '';
+}
+
+function canSendMonthlyLine() {
+  return Boolean(
+    monthlyLineOrigin() &&
+    cloudSession?.user?.uid &&
+    cloudSession.user.uid === window.TUTORFLOW_PUBLIC_TEACHER_UID
+  );
+}
+
+async function requestMonthlyLine(session, origin, path, payload) {
+  const token = await session.user.getIdToken();
+  if (session !== cloudSession) throw Error('登入狀態已變更，請重新操作。');
+  const response = await fetch(origin + path, {
+    method: 'POST',
+    redirect: 'error',
+    cache: 'no-store',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw Error(body.error || '目前無法連線到 LINE 月結服務。');
+  return body;
+}
+
+async function openMonthlyLineModal(studentId, month) {
+  const session = cloudSession;
+  const origin = monthlyLineOrigin();
+  if (!session || !origin || !canSendMonthlyLine()) return;
+  if (session.saving || session.dirty || session.conflict) {
+    toast('請先等待雲端同步完成，再發送 LINE 月結。');
+    return;
+  }
+  openModal(`
+    <div class="modal-head">
+      <div><h2>LINE 月結預覽</h2><p>${esc(month)} · 正在向 LINE Worker 核對雲端課表與綁定家長…</p></div>
+      <button type="button" class="close-btn" data-close>×</button>
+    </div>
+    <p id="monthlyLineStatus" class="form-hint" role="status">正在載入預覽資料…</p>
+    <div id="monthlyLineBody"></div>
+    <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>關閉</button></div>
+  `);
+  try {
+    const data = await requestMonthlyLine(session, origin, '/admin/monthly-preview', {studentId, month});
+    if (session !== cloudSession || !$('#monthlyLineBody')) return;
+    const isMonthEnd = data.settlementTiming === 'monthEnd';
+    const modeLabel = isMonthEnd ? '月末月結（僅計已完成）' : '月初月結';
+    const desc = isMonthEnd
+      ? '送出後會直接傳送時間與金額確認卡，家長確認後即顯示匯款資訊（次月 5 日前繳費）。'
+      : '家長先確認時間，再確認正式費用；兩次確認後 LINE 才會顯示轉帳提醒。';
+    const rowsHtml = data.rows.length
+      ? data.rows.map(row => `<div class="data-action" style="padding:8px 0">
+          <span><strong>${esc(row.date)}</strong> · ${esc(row.start)}–${esc(row.end)}</span>
+          <strong>${fmtMoney(Math.round(row.amount))}</strong>
+        </div>`).join('')
+      : `<p class="form-hint">${isMonthEnd ? '這個月份沒有已完成的課程。' : '這個月份沒有可列出的課程。'}</p>`;
+    const canSend = Boolean(data.recipient?.ticket && data.rows.length);
+    const recipientText = canSend
+      ? `LINE 收件人：${esc(data.recipient.displayName)}`
+      : esc(data.recipient?.message || '目前無法確認已綁定的家長。');
+    openModal(`
+      <div class="modal-head">
+        <div><h2>${esc(data.studentName)}｜LINE 月結</h2><p>${esc(data.month)} · ${modeLabel}</p></div>
+        <button type="button" class="close-btn" data-close>×</button>
+      </div>
+      <div class="notice info">
+        <strong>${fmtMoney(Math.round(data.totals.amount))}</strong> · 共 ${data.rows.length} 堂 · ${Number(data.totals.hours.toFixed(2))} 小時<br>
+        <span>${recipientText}</span>
+      </div>
+      <div style="max-height:220px;overflow:auto;margin:12px 0;padding:0 4px">${rowsHtml}</div>
+      ${canSend ? `
+        <p class="form-hint" style="margin:8px 0 12px">${desc}</p>
+        <form id="monthlyLineSendForm">
+          <div class="field">
+            <label for="monthlyLineNote">卡片備註（選填）</label>
+            <textarea class="input" id="monthlyLineNote" maxlength="200" rows="2" placeholder="選填：會顯示在 LINE 卡片底部"></textarea>
+          </div>
+          <label style="display:flex;align-items:center;gap:8px;margin:12px 0;font-size:13px;font-weight:600;cursor:pointer">
+            <input type="checkbox" id="monthlyLineConfirm" required />
+            我已核對這是該學生的家長（${esc(data.recipient.displayName)}）
+          </label>
+          <p id="monthlyLineSendStatus" class="form-hint" role="status"></p>
+          <div class="form-actions">
+            <button type="button" class="btn btn-ghost" data-close>取消</button>
+            <button type="submit" class="btn btn-primary" id="monthlyLineSubmit">${isMonthEnd ? '送出 LINE 課程與費用確認' : '送出 LINE 時間確認'}</button>
+          </div>
+        </form>
+      ` : `<div class="form-actions"><button type="button" class="btn btn-ghost" data-close>關閉</button></div>`}
+    `);
+    const form = $('#monthlyLineSendForm');
+    if (form) {
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const submitBtn = $('#monthlyLineSubmit');
+        const noteEl = $('#monthlyLineNote');
+        const statusEl = $('#monthlyLineSendStatus');
+        if (submitBtn.disabled || !$('#monthlyLineConfirm').checked) return;
+        const confirmMsg = isMonthEnd
+          ? `將「${data.studentName}」的 ${data.month} 已完成課程與費用確認卡傳給 ${data.recipient.displayName}（次月 5 日前繳費）。確定送出？`
+          : `將「${data.studentName}」的 ${data.month} 上課時間傳給 ${data.recipient.displayName}。確定送出？`;
+        if (!confirm(confirmMsg)) return;
+        submitBtn.disabled = true;
+        noteEl.readOnly = true;
+        statusEl.textContent = isMonthEnd ? '正在送出 LINE 月末課程與費用確認…' : '正在送出 LINE 時間確認…';
+        try {
+          const result = await requestMonthlyLine(session, origin, '/admin/monthly-send', {
+            studentId: data.studentId,
+            month: data.month,
+            ticket: data.recipient.ticket,
+            note: noteEl.value,
+            confirmed: true
+          });
+          if (!result.accepted) throw Error('無法確認 LINE 是否已受理。');
+          const okMsg = result.alreadyAccepted
+            ? (isMonthEnd ? 'LINE 先前已受理這份月末課程與費用確認。' : 'LINE 先前已受理這份時間確認。')
+            : (isMonthEnd ? 'LINE 已受理月末課程與費用確認，等待家長確認後顯示匯款資訊。' : 'LINE 已受理時間確認，等待家長回覆。');
+          toast(okMsg);
+          closeModal();
+        } catch (err) {
+          statusEl.textContent = err.message || '送出失敗，請重試。';
+          submitBtn.disabled = false;
+          noteEl.readOnly = false;
+        }
+      });
+    }
+  } catch (error) {
+    const statusEl = $('#monthlyLineStatus');
+    if (statusEl) statusEl.textContent = error.message || '無法取得 LINE 月結預覽。';
+  }
+}
+
+async function openLessonLineModal(noteId, courseId = '') {
+  const session = cloudSession;
+  const origin = monthlyLineOrigin();
+  if (!session || !origin || !canSendMonthlyLine()) return;
+  if (session.saving || session.dirty || session.conflict) {
+    toast('請先等待雲端同步完成，再發送 LINE 課程紀錄。');
+    return;
+  }
+  openModal(`
+    <div class="modal-head">
+      <div><h2>LINE 課後紀錄預覽</h2><p>正在向 LINE Worker 核對雲端紀錄與綁定家長…</p></div>
+      <button type="button" class="close-btn" data-close>×</button>
+    </div>
+    <p id="lessonLineStatus" class="form-hint" role="status">正在載入預覽資料…</p>
+    <div id="lessonLineBody"></div>
+    <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>關閉</button></div>
+  `);
+  try {
+    const data = await requestMonthlyLine(session, origin, '/admin/lesson-preview', {noteId, courseId});
+    if (session !== cloudSession || !$('#lessonLineBody')) return;
+    const period = data.start && data.end ? `${data.date} ${data.start}–${data.end}` : data.date;
+    const canSend = Boolean(data.recipient?.ticket);
+    const recipientText = canSend
+      ? `LINE 收件人：${esc(data.recipient.displayName)}`
+      : esc(data.recipient?.message || '目前無法確認已綁定的家長。');
+    openModal(`
+      <div class="modal-head">
+        <div><h2>${esc(data.studentName)}｜課後紀錄</h2><p>${esc(period)}</p></div>
+        <button type="button" class="close-btn" data-close>×</button>
+      </div>
+      <div class="notice info">${recipientText}</div>
+      <div class="note-preview-content" style="max-height:260px;overflow:auto;margin:12px 0;white-space:pre-wrap;line-height:1.65">${esc(data.report)}</div>
+      ${canSend ? `
+        <form id="lessonLineSendForm">
+          <label style="display:flex;align-items:center;gap:8px;margin:12px 0;font-size:13px;font-weight:600;cursor:pointer">
+            <input type="checkbox" id="lessonLineConfirm" required />
+            我已核對學生與課後紀錄內容，準備發送給 ${esc(data.recipient.displayName)}
+          </label>
+          <p id="lessonLineSendStatus" class="form-hint" role="status"></p>
+          <div class="form-actions">
+            <button type="button" class="btn btn-ghost" data-close>取消</button>
+            <button type="submit" class="btn btn-primary" id="lessonLineSubmit">確認發送 LINE 課後紀錄</button>
+          </div>
+        </form>
+      ` : `<div class="form-actions"><button type="button" class="btn btn-ghost" data-close>關閉</button></div>`}
+    `);
+    const form = $('#lessonLineSendForm');
+    if (form) {
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const submitBtn = $('#lessonLineSubmit');
+        const statusEl = $('#lessonLineSendStatus');
+        if (submitBtn.disabled || !$('#lessonLineConfirm').checked) return;
+        if (!confirm(`將「${data.studentName}」${data.date} 的課後紀錄發送給 ${data.recipient.displayName}。確定送出？`)) return;
+        submitBtn.disabled = true;
+        statusEl.textContent = '正在發送 LINE 課後紀錄…';
+        try {
+          const result = await requestMonthlyLine(session, origin, '/admin/lesson-send', {
+            noteId: data.noteId,
+            courseId: data.courseId,
+            ticket: data.recipient.ticket,
+            confirmed: true
+          });
+          if (!result.accepted) throw Error('無法確認 LINE 是否已受理。');
+          toast(result.alreadyAccepted ? '此版本課後紀錄先前已由 LINE 受理。' : 'LINE 已受理課後紀錄通知。');
+          closeModal();
+        } catch (err) {
+          statusEl.textContent = err.message || '發送失敗，請重試。';
+          submitBtn.disabled = false;
+        }
+      });
+    }
+  } catch (error) {
+    const statusEl = $('#lessonLineStatus');
+    if (statusEl) statusEl.textContent = error.message || '無法取得課後紀錄預覽。';
+  }
+}
+
 async function loadTeacherEmails(session, origin) {
   const token = await session.user.getIdToken();
   if (session !== cloudSession) return null;

@@ -20,3 +20,6 @@ window.TUTORFLOW_ACCOUNT_ADMIN_URL = '';
 
 // Optional HTTPS origin of the validated availability publisher Worker.
 window.TUTORFLOW_AVAILABILITY_PUBLISHER_URL = '';
+
+// Optional HTTPS origin of the owner's LINE Bot Worker for web monthly billing (owner UID only).
+window.TUTORFLOW_MONTHLY_LINE_URL = 'https://tutor-line-reply.naco727.workers.dev';
