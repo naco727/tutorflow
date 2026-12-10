@@ -4165,9 +4165,18 @@ async function parentRichMenuAdmin(request,env,pathname) {
   return jsonReply({error:'未知操作'},404);
 }
 // ========================================
-// 明日上課提醒（Cloudflare Cron Trigger：建議 0 12 * * * = 台灣時間 20:00）
-// 僅發送給已完成有效綁定之家長，並依課程內容防重複推播。
+// 明日上課提醒（Cloudflare Cron Trigger：建議 */15 * * * *，每 15 分鐘檢查一次）
+// 前一天同一時間（開課前 24 小時）自動提醒，僅發送給已完成有效綁定之家長。
 // ========================================
+const REMINDER_24H_MIN_MS = (23 * 60 + 30) * 60 * 1000;
+const REMINDER_24H_MAX_MS = (24 * 60 + 2) * 60 * 1000;
+function courseStartTimestampMs(course) {
+  if (!course || !/^\d{4}-\d{2}-\d{2}$/.test(course.date || "") ||
+      !/^([01]\d|2[0-3]):[0-5]\d$/.test(course.start || "")) {
+    return NaN;
+  }
+  return Date.parse(course.date + "T" + course.start + ":00+08:00");
+}
 function tomorrowReminderFlex(studentName, date, courses) {
   const rows = courses.flatMap((course, index) => {
     const timeText = (course.start || "") + "–" + (course.end || "");
@@ -4187,7 +4196,7 @@ function tomorrowReminderFlex(studentName, date, courses) {
       body: b([
         t("Nami家教  /  明日上課提醒", {size: "xs", weight: "bold", color: C.green}),
         t(studentName + "｜" + formatDate(date), {size: "xl", weight: "bold", color: C.deep, margin: "sm"}),
-        t("提醒您明天有安排家教課程：", {size: "sm", color: C.muted, margin: "sm"}),
+        t("提醒您明天此時段有安排家教課程：", {size: "sm", color: C.muted, margin: "sm"}),
         sep("lg"),
         ...rows,
         sep("lg"),
@@ -4203,10 +4212,9 @@ async function tomorrowReminderRetryKey(uid, date, studentId, digest) {
   const hex = monthlyHex(bytes);
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join("-");
 }
-async function sendTomorrowReminders(env) {
+async function sendTomorrowReminders(env, nowMs = Date.now()) {
   if (!bindingReady(env) || !env.LINE_CHANNEL_ACCESS_TOKEN) return {sent: 0, skipped: 0, failed: 0};
   const uid = teacherUid(env);
-  const tomorrow = addDays(taipeiToday(), 1);
   const accessToken = await firebaseAccessToken(env);
   const [{workspace}, students] = await Promise.all([
     loadMonthlyWorkspace(env, accessToken, uid),
@@ -4214,17 +4222,22 @@ async function sendTomorrowReminders(env) {
   ]);
   const activeStudentIds = new Set(students.map(s => s.id));
   const studentById = new Map(workspace.students.map(s => [s.id, s]));
-  const coursesByStudent = new Map();
+  const buckets = new Map();
   for (const course of workspace.courses) {
-    if (!course || course.date !== tomorrow || course.status !== "scheduled") continue;
+    if (!course || course.status !== "scheduled") continue;
     if (typeof course.studentId !== "string" || !activeStudentIds.has(course.studentId)) continue;
-    if (!coursesByStudent.has(course.studentId)) coursesByStudent.set(course.studentId, []);
-    coursesByStudent.get(course.studentId).push(course);
+    const startMs = courseStartTimestampMs(course);
+    if (!Number.isFinite(startMs)) continue;
+    const diffMs = startMs - nowMs;
+    if (diffMs < REMINDER_24H_MIN_MS || diffMs > REMINDER_24H_MAX_MS) continue;
+    const key = course.studentId + ":" + course.date;
+    if (!buckets.has(key)) buckets.set(key, {studentId: course.studentId, date: course.date, courses: []});
+    buckets.get(key).courses.push(course);
   }
   let sent = 0;
   let skipped = 0;
   let failed = 0;
-  for (const [studentId, list] of coursesByStudent) {
+  for (const {studentId, date, courses: list} of buckets.values()) {
     try {
       const binding = await getBoundParent(env, studentId, accessToken, workspace, activeStudentIds);
       if (!binding) {
@@ -4232,26 +4245,38 @@ async function sendTomorrowReminders(env) {
         continue;
       }
       const courses = list.slice().sort((a, b) => String(a.start || "").localeCompare(String(b.start || "")) || String(a.id || "").localeCompare(String(b.id || "")));
-      const digest = monthlyHex(await monthlyDigest(JSON.stringify(
-        courses.map(c => [c.id, c.start || "", c.end || "", c.title || "", c.location || ""])
-      )));
-      const logKey = "reminder:tomorrow:" + uid + ":" + tomorrow + ":" + studentId + ":" + digest;
-      if (await env.MONTHLY_BINDINGS.get(logKey)) {
+      const pendingCourses = [];
+      const pendingDigests = [];
+      for (const course of courses) {
+        const digest = monthlyHex(await monthlyDigest(JSON.stringify(
+          [course.id, course.date, course.start || "", course.end || "", course.title || "", course.location || ""]
+        )));
+        const logKey = "reminder:24h:" + uid + ":" + course.id + ":" + digest;
+        if (!await env.MONTHLY_BINDINGS.get(logKey)) {
+          pendingCourses.push(course);
+          pendingDigests.push({logKey, digest, course});
+        }
+      }
+      if (!pendingCourses.length) {
         skipped++;
         continue;
       }
-      const studentName = studentById.get(studentId)?.name || courses[0]?.studentNameSnapshot || "學生";
-      const retryKey = await tomorrowReminderRetryKey(uid, tomorrow, studentId, digest);
-      await pushMessage(env, binding.lineUserId, tomorrowReminderFlex(studentName, tomorrow, courses), retryKey);
-      await env.MONTHLY_BINDINGS.put(logKey, JSON.stringify({
-        status: "sent", studentId, date: tomorrow, sentAt: new Date().toISOString()
-      }), {expirationTtl: 3 * 24 * 60 * 60});
+      const batchDigest = monthlyHex(await monthlyDigest(JSON.stringify(pendingDigests.map(x => x.digest))));
+      const studentName = studentById.get(studentId)?.name || pendingCourses[0]?.studentNameSnapshot || "學生";
+      const retryKey = await tomorrowReminderRetryKey(uid, date, studentId, batchDigest);
+      await pushMessage(env, binding.lineUserId, tomorrowReminderFlex(studentName, date, pendingCourses), retryKey);
+      const sentAt = new Date(nowMs).toISOString();
+      await Promise.all(pendingDigests.map(({logKey, course}) =>
+        env.MONTHLY_BINDINGS.put(logKey, JSON.stringify({
+          status: "sent", studentId, courseId: course.id, date, sentAt
+        }), {expirationTtl: 3 * 24 * 60 * 60})
+      ));
       sent++;
     } catch (error) {
       failed++;
       console.error("Tomorrow reminder failed", {code: error?.code || error?.name || "Error"});
     }
   }
-  console.log("Tomorrow reminders finished", {date: tomorrow, matchedStudents: coursesByStudent.size, sent, skipped, failed});
-  return {date: tomorrow, sent, skipped, failed};
+  console.log("Tomorrow reminders finished", {matchedBuckets: buckets.size, sent, skipped, failed});
+  return {matchedBuckets: buckets.size, sent, skipped, failed};
 }

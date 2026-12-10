@@ -349,7 +349,7 @@ test('owner can preview and send lesson notes from TutorFlow web while other tea
   assert.equal(secondPreview.recipient.ticket, undefined);
 });
 
-test('scheduled cron sends tomorrow reminders only to bound parents and deduplicates repeats', async t => {
+test('scheduled cron sends 24h-ahead reminders only to bound parents and deduplicates repeats', async t => {
   const {privateKey} = generateKeyPairSync('rsa', {modulusLength: 2048});
   const parentId = 'U0123456789abcdef0123456789abcdef';
   const binding = {
@@ -368,13 +368,34 @@ test('scheduled cron sends tomorrow reminders only to bound parents and deduplic
       client_email: 'service@example.invalid', project_id: project, private_key: privateKey.export({format: 'pem', type: 'pkcs8'})
     })
   };
-  const taipeiTodayParts = Object.fromEntries(
-    new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit'})
-      .formatToParts(new Date()).map(p => [p.type, p.value])
+  // Build a course starting ~23h50m from now in Asia/Taipei so it falls inside [23h30m, 24h02m].
+  const targetMs = Date.now() + (23 * 60 + 50) * 60 * 1000;
+  const targetParts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    }).formatToParts(new Date(targetMs)).map(p => [p.type, p.value])
   );
-  const tomorrowDate = new Date(`${taipeiTodayParts.year}-${taipeiTodayParts.month}-${taipeiTodayParts.day}T00:00:00Z`);
-  tomorrowDate.setUTCDate(tomorrowDate.getUTCDate() + 1);
-  const tomorrow = tomorrowDate.toISOString().slice(0, 10);
+  const targetDate = `${targetParts.year}-${targetParts.month}-${targetParts.day}`;
+  const targetStart = `${targetParts.hour}:${targetParts.minute}`;
+  const targetEndMs = targetMs + 90 * 60 * 1000;
+  const endParts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    }).formatToParts(new Date(targetEndMs)).map(p => [p.type, p.value])
+  );
+  const targetEnd = `${endParts.hour}:${endParts.minute}`;
+
+  // Another course 28h from now should NOT trigger yet.
+  const laterMs = Date.now() + 28 * 60 * 60 * 1000;
+  const laterParts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    }).formatToParts(new Date(laterMs)).map(p => [p.type, p.value])
+  );
+  const laterDate = `${laterParts.year}-${laterParts.month}-${laterParts.day}`;
+  const laterStart = `${laterParts.hour}:${laterParts.minute}`;
 
   const workspace = {
     students: [
@@ -382,9 +403,10 @@ test('scheduled cron sends tomorrow reminders only to bound parents and deduplic
       {id: 's2', name: '未綁定學生', rate: 600}
     ],
     courses: [
-      {id: 'c1', studentId: 's1', date: tomorrow, start: '19:00', end: '20:30', title: '國中數學', location: '線上', status: 'scheduled'},
-      {id: 'c2', studentId: 's1', date: tomorrow, start: '21:00', end: '22:00', title: '取消課程', status: 'cancelled'},
-      {id: 'c3', studentId: 's2', date: tomorrow, start: '18:00', end: '19:00', title: '未綁定課程', status: 'scheduled'}
+      {id: 'c1', studentId: 's1', date: targetDate, start: targetStart, end: targetEnd, title: '國中數學', location: '線上', status: 'scheduled'},
+      {id: 'c2', studentId: 's1', date: targetDate, start: targetStart, end: targetEnd, title: '取消課程', status: 'cancelled'},
+      {id: 'c3', studentId: 's2', date: targetDate, start: targetStart, end: targetEnd, title: '未綁定課程', status: 'scheduled'},
+      {id: 'c4', studentId: 's1', date: laterDate, start: laterStart, end: laterStart, title: '尚未到24h課程', status: 'scheduled'}
     ],
     notes: []
   };
@@ -423,11 +445,12 @@ test('scheduled cron sends tomorrow reminders only to bound parents and deduplic
   const text = JSON.stringify(pushed[0]);
   assert.match(text, /明日上課提醒/);
   assert.match(text, /已綁定學生/);
-  assert.match(text, /19:00–20:30/);
+  assert.match(text, new RegExp(targetStart));
   assert.doesNotMatch(text, /取消課程/);
   assert.doesNotMatch(text, /未綁定學生/);
+  assert.doesNotMatch(text, /尚未到24h課程/);
 
-  // Running scheduled again for the same day/schedule does not push a duplicate.
+  // Running scheduled again in the same 24h window does not push a duplicate.
   const jobs2 = [];
   await worker.scheduled({}, configured, {waitUntil: job => jobs2.push(job)});
   await Promise.all(jobs2);
