@@ -2482,19 +2482,23 @@ function monthlyActionBody(flow, action) {
   return JSON.stringify([flow.id, flow.teacherUid, flow.lineUserId, flow.scheduleDigest, action]);
 }
 async function monthlyCardActions(flow, secret, showFees) {
-  // type=message 才是真正送出家長文字訊息，官方帳號管理後台能看到。
   const isMonthEnd = flow?.settlementTiming === "monthEnd";
+  const confirmType = showFees ? "fees-ok" : "times-ok";
+  const confirmSig = await signMonthlyData(monthlyActionBody(flow, confirmType), secret);
   const confirm = {
-    type: "message",
+    type: "postback",
     label: showFees ? (isMonthEnd ? "確認" : "確認課程與費用") : "時間正確",
-    text: showFees ? "已確認金額" : "已確認課表"
+    data: "tf-monthly:" + flow.id + ":" + confirmType + ":" + confirmSig
   };
   if (isMonthEnd && showFees) {
     return [confirm];
   }
-  // Message action: both parent and teacher can see the actual message in LINE chat.
-  // The incoming text still resolves to the active signed monthly flow server-side.
-  const change = {type: "message", label: "有異動", text: "需要調整課表"};
+  const changeSig = await signMonthlyData(monthlyActionBody(flow, "changes"), secret);
+  const change = {
+    type: "postback",
+    label: "有異動",
+    data: "tf-monthly:" + flow.id + ":changes:" + changeSig
+  };
   return [confirm, change];
 }
 async function monthlyDigest(value) {
@@ -2613,24 +2617,18 @@ async function handleMonthlyConfirmation(event, env, data, preloaded = null) {
   try {
     const key = monthlyFlowKey(env, id);
     const flow = await env.MONTHLY_BINDINGS.get(key, "json");
-    if (!flow || flow.expiresAt <= Date.now()) {
-      return await message("這份確認暫時無法讀取或已過期。請稍後重試，或請老師重新傳送。");
-    }
+    if (!flow || flow.expiresAt <= Date.now()) return;
     if (flow.lineUserId !== sender || !await validSignature(monthlyActionBody(flow, action), signature, env.MONTHLY_ADMIN_KEY)) return;
     const accessToken = preloaded?.accessToken || await firebaseAccessToken(env);
     const workspace = (preloaded?.workspace && flow.teacherUid === teacherUid(env))
       ? preloaded.workspace
       : (await loadMonthlyWorkspace(env, accessToken, flow.teacherUid)).workspace;
     const binding = await getBoundParent(env, flow.studentId, accessToken, workspace);
-    if (!binding || binding.lineUserId !== sender || binding.boundAt !== flow.boundAt) {
-      return await message("這份確認的家長綁定已更新，請老師重新傳送。");
-    }
+    if (!binding || binding.lineUserId !== sender || binding.boundAt !== flow.boundAt) return;
     const kv = env.MONTHLY_BINDINGS;
     const activeKey = monthlyActiveFlowKey(flow);
     const active = await kv.get(activeKey);
-    if (active !== flow.id) {
-      return await message(active ? "這份確認已更新，請使用老師最新傳送的卡片。" : "這份確認暫時無法讀取，請稍後再試。");
-    }
+    if (active !== flow.id) return;
     // Once completed, ignore old buttons silently.
     if (await kv.get(key + ":transfer-sent")) return;
     if (action === "changes") {
@@ -2649,9 +2647,7 @@ async function handleMonthlyConfirmation(event, env, data, preloaded = null) {
       kv.get(key + ":fees-sent"), kv.get(key + ":transfer-sent")
     ]);
     if (changesBefore || transferAlreadySent) return;
-    if (activeBefore !== flow.id) {
-      return await message("這份確認已更新，請使用老師最新傳送的卡片。");
-    }
+    if (activeBefore !== flow.id) return;
     if (action === "times-ok" && feeAlreadySent) return;
     // Reject fee confirmation unless this flow has already sent the fee card.
     if (action === "fees-ok" && !feeAlreadySent) return;
